@@ -48,6 +48,56 @@ Evaluation (server-side):
 - **Cache with TTL poll.** Evaluations read an in-memory cache refreshed
   every 15 seconds; a stale cache serves the default, not an error.
 
+## Worked example: rollout buckets
+
+A percentage rollout puts each user in a stable bucket, 0–99, computed
+from `sha256(targeting_key + ":" + flag_key)`. The rule matches when the
+bucket is below the rollout percent — so the same user always gets the
+same answer, and raising the percent only adds users, never removes one.
+
+Setup — a 50% rollout of the new checkout flow:
+
+```python
+from src.flags import FlagDef, Rule, MemoryStore, Client
+
+registry = {'checkout.new-flow': FlagDef(key='checkout.new-flow',
+                                         kind='boolean', default=False)}
+store = MemoryStore()
+store.set_rules('checkout.new-flow',
+    [Rule(rule_id='rollout-50', value=True, rollout_percent=50)],
+    actor='release-manager')
+client = Client(registry, store)
+```
+
+Buckets for `checkout.new-flow` (from `src.flags.bucket`):
+
+| user | bucket | 50% rollout | why |
+| --- | --- | --- | --- |
+| user-006 | 40 | **in** — `True` (`rule_match`, `rollout-50`) | 40 < 50 |
+| user-008 | 41 | **in** — `True` | 41 < 50 |
+| user-010 | 33 | **in** — `True` | 33 < 50 |
+| user-001 | 85 | out — `False` (`default`) | 85 ≥ 50 |
+| user-003 | 54 | out — `False` (`default`) | 54 ≥ 50, just over the line |
+
+Across 20 users (`user-001` … `user-020`), 8 land in the rollout at 50%
+(user-006, user-008, user-010, user-014, user-015, user-016, user-019,
+user-020) and 12 stay on the default — close to half, as expected from a
+hash, not exact, because buckets are pseudo-random.
+
+Three properties worth knowing:
+
+- **Stable.** Evaluating the same user twice returns the same value —
+  there is no randomness anywhere in the path, only the hash.
+- **Per flag.** A bucket belongs to one (user, flag) pair: user-006 is
+  bucket 40 for `checkout.new-flow` but bucket 53 for
+  `pricing.variant`, so the same user can be in one rollout and out of
+  another.
+- **Monotonic.** Raising the rollout from 50% to 75% keeps the 8 users
+  already in and adds the 5 whose buckets fall in 50–74 (user-003 at 54,
+  user-004 at 64, user-007 at 73, user-011 at 72, user-012 at 69) — 13
+  in total. Nobody who had the new flow loses it when you widen the
+  rollout.
+
 ## Run it
 
 ```bash
